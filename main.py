@@ -71,6 +71,7 @@ if uploaded_file is None:
 
 try:
 
+    # Load a new uploaded dataset
     if (
         "uploaded_name" not in st.session_state
         or st.session_state.uploaded_name != uploaded_file.name
@@ -81,6 +82,13 @@ try:
         st.session_state.original_df = uploaded_df.copy()
         st.session_state.df = uploaded_df.copy()
         st.session_state.uploaded_name = uploaded_file.name
+
+    # Initialize session state if needed
+    if "original_df" not in st.session_state:
+        st.session_state.original_df = load_data(uploaded_file).copy()
+
+    if "df" not in st.session_state:
+        st.session_state.df = st.session_state.original_df.copy()
 
     menu = st.sidebar.radio(
         "Navigation",
@@ -97,6 +105,7 @@ try:
 
     df = st.session_state.df.copy()
 
+
     # =========================
     # DASHBOARD
     # =========================
@@ -111,10 +120,12 @@ try:
 
         col1.metric("Rows", len(df))
         col2.metric("Columns", len(df.columns))
+
         col3.metric(
             "Missing Values",
             int(df.isnull().sum().sum())
         )
+
         col4.metric(
             "Duplicate Rows",
             int(df.duplicated().sum())
@@ -137,10 +148,12 @@ try:
 
         col1.metric("Original Rows", len(original))
         col2.metric("Current Rows", len(df))
+
         col3.metric(
             "Rows Removed",
             max(0, len(original) - len(df))
         )
+
 
     # =========================
     # DATA EXPLORER
@@ -165,6 +178,7 @@ try:
 
         st.subheader("Descriptive Statistics")
         st.dataframe(descriptive_statistics(df))
+
 
     # =========================
     # DATA CLEANING
@@ -196,7 +210,7 @@ try:
 
         st.divider()
 
-        # MISSING VALUES
+        # 1. HANDLE MISSING VALUES
 
         st.subheader("1. Handle Missing Values")
 
@@ -252,7 +266,7 @@ try:
 
         st.divider()
 
-        # DUPLICATES
+        # 2. REMOVE DUPLICATES
 
         st.subheader("2. Remove Duplicates")
 
@@ -285,7 +299,7 @@ try:
 
         st.divider()
 
-        # DATA TYPES
+        # 3. CONVERT DATA TYPES
 
         st.subheader("3. Convert Data Types")
 
@@ -333,64 +347,83 @@ try:
 
         st.divider()
 
-        # OUTLIERS
+        # 4. DETECT AND REMOVE OUTLIERS
 
         st.subheader("4. Detect and Remove Outliers")
 
-        numeric_columns = current.select_dtypes(
-            include="number"
-        ).columns.tolist()
+        # Exclude IDs and binary columns such as Country_...
+        numeric_columns = [
+            col
+            for col in current.select_dtypes(include="number").columns
+            if current[col].nunique(dropna=True) > 10
+            and col.lower() not in ["id", "responseid"]
+        ]
 
         if numeric_columns:
 
             selected = st.multiselect(
                 "Select numerical columns",
                 numeric_columns,
-                default=numeric_columns,
+                default=[],
                 key="outlier_columns"
+            )
+
+            st.caption(
+                "Choose only meaningful numerical columns. "
+                "Country indicator columns and ID columns are excluded."
             )
 
             if st.button("Detect Outliers"):
 
-                result = detect_outliers_iqr(
-                    st.session_state.df,
-                    selected
-                )
+                if not selected:
+                    st.warning("Please select at least one column.")
 
-                for col, indexes in result.items():
+                else:
 
-                    st.write(
-                        f"{col}: {len(indexes)} outliers detected"
+                    result = detect_outliers_iqr(
+                        st.session_state.df,
+                        selected
                     )
+
+                    for col, indexes in result.items():
+
+                        st.write(
+                            f"{col}: {len(indexes)} outliers detected"
+                        )
 
             if st.button("Remove Outliers"):
 
-                old_df = st.session_state.df.copy()
+                if not selected:
+                    st.warning("Please select at least one column.")
 
-                result = remove_outliers_iqr(
-                    old_df,
-                    selected
-                )
+                else:
 
-                st.session_state.df = result
+                    old_df = st.session_state.df.copy()
 
-                st.success("Outliers removed successfully!")
+                    result = remove_outliers_iqr(
+                        old_df,
+                        selected
+                    )
 
-                col1, col2, col3 = st.columns(3)
+                    st.session_state.df = result
 
-                col1.metric("Rows Before", len(old_df))
-                col2.metric("Rows After", len(result))
+                    st.success("Outliers removed successfully!")
 
-                col3.metric(
-                    "Rows Removed",
-                    len(old_df) - len(result)
-                )
+                    col1, col2, col3 = st.columns(3)
 
-                st.dataframe(result, use_container_width=True)
+                    col1.metric("Rows Before", len(old_df))
+                    col2.metric("Rows After", len(result))
+
+                    col3.metric(
+                        "Rows Removed",
+                        len(old_df) - len(result)
+                    )
+
+                    st.dataframe(result, use_container_width=True)
 
         else:
 
-            st.info("No numerical columns available.")
+            st.info("No suitable numerical columns available.")
 
         st.divider()
 
@@ -429,6 +462,7 @@ try:
             st.success("Dataset reset successfully!")
 
             st.rerun()
+
 
     # =========================
     # EDA
@@ -513,11 +547,14 @@ try:
         if st.button("Analyze Relationship"):
 
             try:
+
                 st.dataframe(
                     analyze_relationship(df, col1, col2)
                 )
+
             except Exception as e:
                 st.error(str(e))
+
 
     # =========================
     # VISUALIZATION
@@ -614,15 +651,11 @@ try:
 
                     if chart == "Scatter Plot":
 
-                        fig = create_scatter_plot(
-                            df, x, y
-                        )
+                        fig = create_scatter_plot(df, x, y)
 
                     else:
 
-                        fig = create_line_chart(
-                            df, x, y
-                        )
+                        fig = create_line_chart(df, x, y)
 
                     st.plotly_chart(
                         fig,
@@ -647,6 +680,7 @@ try:
 
                 except Exception as e:
                     st.error(str(e))
+
 
     # =========================
     # DATA PREPROCESSING
@@ -733,17 +767,11 @@ try:
 
                 if method == "StandardScaler":
 
-                    result, _ = standard_scale(
-                        df,
-                        columns
-                    )
+                    result, _ = standard_scale(df, columns)
 
                 else:
 
-                    result, _ = minmax_scale(
-                        df,
-                        columns
-                    )
+                    result, _ = minmax_scale(df, columns)
 
                 st.session_state.df = result
 
@@ -753,6 +781,7 @@ try:
 
             except Exception as e:
                 st.error(str(e))
+
 
     # =========================
     # EXPORT & DOWNLOAD
@@ -788,6 +817,7 @@ try:
             file_name="analysis_report.txt",
             mime="text/plain"
         )
+
 
 except Exception as e:
 
