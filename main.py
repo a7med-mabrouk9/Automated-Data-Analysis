@@ -33,10 +33,31 @@ from visualization import (
     create_line_chart,
     create_pie_chart,
     create_scatter_plot,
+    get_correlation_columns,
 )
 
 
 MAX_HISTORY = 10
+MULTISELECT_KEYS = (
+    "missing_columns",
+    "outlier_columns",
+    "label_columns",
+    "onehot_columns",
+    "scaling_columns",
+)
+
+
+def _clear_multiselect_state():
+    for key in MULTISELECT_KEYS:
+        st.session_state.pop(key, None)
+
+
+def _prune_multiselect_state(key, valid_options):
+    if key in st.session_state:
+        valid_set = set(valid_options)
+        st.session_state[key] = [
+            col for col in st.session_state[key] if col in valid_set
+        ]
 
 
 def _get_file_key(uploaded_file):
@@ -58,6 +79,7 @@ def _init_or_reload_data(uploaded_file):
         st.session_state.encoders = {}
         st.session_state.scalers = {}
         st.session_state.flash = None
+        _clear_multiselect_state()
 
     st.session_state.setdefault("history", [])
     st.session_state.setdefault("encoders", {})
@@ -136,6 +158,7 @@ def render_sidebar_controls():
         st.session_state.history = []
         st.session_state.encoders = {}
         st.session_state.scalers = {}
+        _clear_multiselect_state()
         st.session_state.flash = ("info", "Dataset reset to original upload.", None)
         st.rerun()
 
@@ -216,6 +239,7 @@ def render_data_cleaning(df):
     st.subheader("1. Handle Missing Values")
 
     cols_with_missing = [col for col in df.columns if df[col].isnull().any()]
+    _prune_multiselect_state("missing_columns", df.columns.tolist())
     columns = st.multiselect(
         "Select columns",
         df.columns.tolist(),
@@ -330,6 +354,7 @@ def render_data_cleaning(df):
     numeric_columns = _get_true_numeric_columns(df)
 
     if numeric_columns:
+        _prune_multiselect_state("outlier_columns", numeric_columns)
         selected = st.multiselect(
             "Select numerical columns",
             numeric_columns,
@@ -339,6 +364,15 @@ def render_data_cleaning(df):
         st.caption(
             "Select meaningful numerical columns only (avoid ID or binary indicator columns)."
         )
+
+        low_card_cols = [
+            col for col in selected if df[col].nunique(dropna=True) <= 2
+        ]
+        if low_card_cols:
+            st.warning(
+                "Binary or constant columns selected "
+                f"({', '.join(low_card_cols)}). IQR may flag every minority value as an outlier."
+            )
 
         col1, col2 = st.columns(2)
         if col1.button("Detect Outliers"):
@@ -461,22 +495,33 @@ def render_visualization(df):
     )
 
     numeric_columns = _get_true_numeric_columns(df)
+    fig = None
 
-    if chart == "Histogram":
-        if numeric_columns:
-            column = st.selectbox("Column", numeric_columns)
-            if st.button("Create Chart"):
-                st.plotly_chart(create_histogram(df, column), use_container_width=True)
-        else:
-            st.warning("No numerical columns available.")
+    try:
+        if chart == "Histogram":
+            if numeric_columns:
+                column = st.selectbox("Column", numeric_columns)
+                use_custom_bins = st.checkbox("Set custom number of bins", value=False)
+                nbins = (
+                    st.slider("Number of bins", min_value=5, max_value=100, value=30)
+                    if use_custom_bins
+                    else None
+                )
+                fig = create_histogram(df, column, nbins=nbins)
+            else:
+                st.warning("No numerical columns available.")
 
-    elif chart in ("Bar Chart", "Pie Chart"):
-        column = st.selectbox("Column", df.columns)
-        default_top = 20 if chart == "Bar Chart" else 15
-        top_n = st.slider("Max categories shown", min_value=5, max_value=50, value=default_top)
-        include_missing = st.checkbox("Include missing values", value=False)
+        elif chart in ("Bar Chart", "Pie Chart"):
+            column = st.selectbox("Column", df.columns)
+            default_top = 20 if chart == "Bar Chart" else 15
+            top_n = st.slider(
+                "Max categories shown",
+                min_value=5,
+                max_value=50,
+                value=default_top,
+            )
+            include_missing = st.checkbox("Include missing values", value=False)
 
-        if st.button("Create Chart"):
             if chart == "Bar Chart":
                 fig = create_bar_chart(
                     df,
@@ -491,40 +536,65 @@ def render_visualization(df):
                     top_n=top_n,
                     include_missing=include_missing,
                 )
-            st.plotly_chart(fig, use_container_width=True)
 
-    elif chart == "Box Plot":
-        if numeric_columns:
-            column = st.selectbox("Column", numeric_columns)
-            if st.button("Create Chart"):
-                st.plotly_chart(create_box_plot(df, column), use_container_width=True)
-        else:
-            st.warning("No numerical columns available.")
+        elif chart == "Box Plot":
+            if numeric_columns:
+                column = st.selectbox("Column", numeric_columns)
+                fig = create_box_plot(df, column)
+            else:
+                st.warning("No numerical columns available.")
 
-    elif chart == "Scatter Plot":
-        if len(numeric_columns) >= 2:
-            x = st.selectbox("X Axis", numeric_columns)
-            y = st.selectbox("Y Axis", numeric_columns, index=1)
-            if st.button("Create Chart"):
-                st.plotly_chart(create_scatter_plot(df, x, y), use_container_width=True)
-        else:
-            st.warning("At least two numerical columns are required.")
+        elif chart == "Scatter Plot":
+            if len(numeric_columns) >= 2:
+                x = st.selectbox("X Axis", numeric_columns)
+                y = st.selectbox("Y Axis", numeric_columns, index=1)
+                if x == y:
+                    st.info("You selected the same column for X and Y axes.")
+                fig = create_scatter_plot(df, x, y)
+            else:
+                st.warning("At least two numerical columns are required.")
 
-    elif chart == "Line Chart":
-        if numeric_columns:
-            x = st.selectbox("X Axis (sorted)", df.columns.tolist())
-            y = st.selectbox("Y Axis", numeric_columns)
-            if st.button("Create Chart"):
-                st.plotly_chart(create_line_chart(df, x, y), use_container_width=True)
-        else:
-            st.warning("At least one numerical column is required for the Y axis.")
+        elif chart == "Line Chart":
+            if numeric_columns:
+                x = st.selectbox("X Axis (sorted)", df.columns.tolist())
+                y = st.selectbox("Y Axis", numeric_columns)
+                aggregation = st.selectbox(
+                    "When X has duplicate values",
+                    ["mean", "sum", "median", "none"],
+                    index=0,
+                )
+                if x == y:
+                    st.info("You selected the same column for X and Y axes.")
+                fig = create_line_chart(df, x, y, aggregation=aggregation)
+            else:
+                st.warning("At least one numerical column is required for the Y axis.")
 
-    elif chart == "Correlation Heatmap":
-        if st.button("Create Chart"):
-            try:
-                st.plotly_chart(create_correlation_heatmap(df), use_container_width=True)
-            except ValueError as e:
-                st.error(str(e))
+        elif chart == "Correlation Heatmap":
+            usable_cols, dropped_cols = get_correlation_columns(df)
+            if dropped_cols:
+                st.info(
+                    "Excluded constant or all-missing column(s): "
+                    f"{', '.join(dropped_cols)}"
+                )
+            if len(usable_cols) > 15:
+                st.info(
+                    f"Showing {len(usable_cols)} columns; cell value labels are "
+                    "hidden to keep the heatmap readable."
+                )
+            fig = create_correlation_heatmap(df)
+    except ValueError as e:
+        st.error(str(e))
+        return
+
+    if fig is not None:
+        st.plotly_chart(fig, use_container_width=True)
+        html_bytes = fig.to_html(include_plotlyjs="cdn").encode("utf-8")
+        st.download_button(
+            "Download Chart (HTML)",
+            data=html_bytes,
+            file_name=f"{chart.lower().replace(' ', '_')}.html",
+            mime="text/html",
+        )
 
 
 def render_preprocessing(df):
@@ -534,6 +604,7 @@ def render_preprocessing(df):
     numeric_columns = _get_true_numeric_columns(df)
 
     st.subheader("Label Encoding")
+    _prune_multiselect_state("label_columns", categorical_columns)
     label_cols = st.multiselect(
         "Select categorical columns",
         categorical_columns,
@@ -556,6 +627,7 @@ def render_preprocessing(df):
     st.divider()
 
     st.subheader("One Hot Encoding")
+    _prune_multiselect_state("onehot_columns", categorical_columns)
     onehot_cols = st.multiselect(
         "Select columns",
         categorical_columns,
@@ -579,6 +651,7 @@ def render_preprocessing(df):
     st.divider()
 
     st.subheader("Feature Scaling")
+    _prune_multiselect_state("scaling_columns", numeric_columns)
     scale_cols = st.multiselect(
         "Select numerical columns",
         numeric_columns,
