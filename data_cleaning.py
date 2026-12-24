@@ -1,108 +1,171 @@
 import pandas as pd
 
 
-def handle_missing_values(df, strategy="mean", columns=None, fill_value=None):
-    df = df.copy()
+def handle_missing_values(df, strategy, columns=None, fill_value=None):
+    """Handle missing values without unexpectedly deleting rows."""
+
+    result = df.copy()
 
     if columns is None:
-        columns = df.columns.tolist()
+        columns = result.columns.tolist()
+
+    columns = [col for col in columns if col in result.columns]
+
+    if not columns:
+        return result
+
+    if strategy == "drop":
+        return result.dropna(subset=columns).reset_index(drop=True)
 
     for col in columns:
-        if col not in df.columns:
+
+        if not result[col].isnull().any():
             continue
 
-        if strategy == "drop":
-            df = df.dropna(subset=[col])
-
-        elif strategy == "mean":
-            if pd.api.types.is_numeric_dtype(df[col]):
-                df[col] = df[col].fillna(df[col].mean())
+        if strategy == "mean":
+            if pd.api.types.is_numeric_dtype(result[col]):
+                value = result[col].mean()
+            else:
+                modes = result[col].mode(dropna=True)
+                value = modes.iloc[0] if not modes.empty else None
 
         elif strategy == "median":
-            if pd.api.types.is_numeric_dtype(df[col]):
-                df[col] = df[col].fillna(df[col].median())
+            if pd.api.types.is_numeric_dtype(result[col]):
+                value = result[col].median()
+            else:
+                modes = result[col].mode(dropna=True)
+                value = modes.iloc[0] if not modes.empty else None
 
         elif strategy == "mode":
-            modes = df[col].mode()
-            if not modes.empty:
-                df[col] = df[col].fillna(modes.iloc[0])
+            modes = result[col].mode(dropna=True)
+            value = modes.iloc[0] if not modes.empty else None
 
         elif strategy == "constant":
-            df[col] = df[col].fillna(fill_value)
+            if fill_value is None or str(fill_value) == "":
+                raise ValueError("Please enter a replacement value.")
+
+            value = fill_value
+
+            if pd.api.types.is_numeric_dtype(result[col]):
+                try:
+                    value = pd.to_numeric(value)
+                except (TypeError, ValueError):
+                    raise ValueError(
+                        f"Replacement value for '{col}' must be a number."
+                    )
 
         else:
-            raise ValueError("Invalid missing values strategy")
+            raise ValueError(f"Unsupported strategy: {strategy}")
 
-    return df
+        if value is not None and pd.notna(value):
+            result[col] = result[col].fillna(value)
+
+    return result
 
 
 def remove_duplicates(df):
-    return df.drop_duplicates().copy()
+    """Remove duplicate rows."""
+    return df.drop_duplicates().reset_index(drop=True)
 
 
-def convert_data_types(df, type_mapping):
-    df = df.copy()
+def convert_data_types(df, conversions):
+    """Convert columns to requested data types."""
 
-    for col, data_type in type_mapping.items():
-        if col not in df.columns:
-            continue
+    result = df.copy()
 
-        if data_type == "numeric":
-            df[col] = pd.to_numeric(df[col], errors="coerce")
+    for column, target_type in conversions.items():
 
-        elif data_type == "string":
-            df[col] = df[col].astype("string")
+        if column not in result.columns:
+            raise ValueError(f"Column '{column}' does not exist.")
 
-        elif data_type == "datetime":
-            df[col] = pd.to_datetime(df[col], errors="coerce")
+        if target_type == "numeric":
+            result[column] = pd.to_numeric(
+                result[column], errors="coerce"
+            )
 
-        elif data_type == "category":
-            df[col] = df[col].astype("category")
+        elif target_type == "string":
+            result[column] = result[column].astype("string")
 
-    return df
+        elif target_type == "datetime":
+            result[column] = pd.to_datetime(
+                result[column], errors="coerce"
+            )
 
+        elif target_type == "category":
+            result[column] = result[column].astype("category")
 
-def detect_outliers_iqr(df, columns=None):
-    if columns is None:
-        columns = df.select_dtypes(include="number").columns.tolist()
+        else:
+            raise ValueError(f"Unsupported data type: {target_type}")
 
-    outliers = {}
-
-    for col in columns:
-        if col not in df.columns:
-            continue
-
-        q1 = df[col].quantile(0.25)
-        q3 = df[col].quantile(0.75)
-        iqr = q3 - q1
-
-        lower = q1 - 1.5 * iqr
-        upper = q3 + 1.5 * iqr
-
-        outliers[col] = df[
-            (df[col] < lower) | (df[col] > upper)
-        ].index.tolist()
-
-    return outliers
+    return result
 
 
-def remove_outliers_iqr(df, columns=None):
-    df = df.copy()
+def detect_outliers_iqr(df, columns):
+    """Detect outliers using IQR method."""
 
-    if columns is None:
-        columns = df.select_dtypes(include="number").columns.tolist()
+    result = {}
 
     for col in columns:
+
         if col not in df.columns:
             continue
 
-        q1 = df[col].quantile(0.25)
-        q3 = df[col].quantile(0.75)
+        if not pd.api.types.is_numeric_dtype(df[col]):
+            continue
+
+        values = df[col].dropna()
+
+        if values.empty:
+            result[col] = []
+            continue
+
+        q1 = values.quantile(0.25)
+        q3 = values.quantile(0.75)
+
         iqr = q3 - q1
 
-        lower = q1 - 1.5 * iqr
-        upper = q3 + 1.5 * iqr
+        lower_bound = q1 - 1.5 * iqr
+        upper_bound = q3 + 1.5 * iqr
 
-        df = df[(df[col] >= lower) & (df[col] <= upper)]
+        mask = (
+            (df[col] < lower_bound)
+            | (df[col] > upper_bound)
+        )
 
-    return df.copy()
+        result[col] = df.index[mask.fillna(False)].tolist()
+
+    return result
+
+
+def remove_outliers_iqr(df, columns):
+    """Remove outliers using IQR method."""
+
+    result = df.copy()
+
+    for col in columns:
+
+        if col not in result.columns:
+            continue
+
+        if not pd.api.types.is_numeric_dtype(result[col]):
+            continue
+
+        values = result[col].dropna()
+
+        if values.empty:
+            continue
+
+        q1 = values.quantile(0.25)
+        q3 = values.quantile(0.75)
+
+        iqr = q3 - q1
+
+        lower_bound = q1 - 1.5 * iqr
+        upper_bound = q3 + 1.5 * iqr
+
+        result = result[
+            result[col].isna()
+            | result[col].between(lower_bound, upper_bound)
+        ]
+
+    return result.reset_index(drop=True)

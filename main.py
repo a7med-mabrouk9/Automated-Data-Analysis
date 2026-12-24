@@ -1,4 +1,3 @@
-
 import streamlit as st
 import pandas as pd
 
@@ -223,7 +222,13 @@ try:
 
         strategy = st.selectbox(
             "Missing Values Strategy",
-            ["mean", "median", "mode", "drop", "constant"]
+            ["mean", "median", "mode", "constant"],
+            index=2
+        )
+
+        st.caption(
+            "Missing values are filled without deleting rows. "
+            "Use mean/median for numerical columns and mode for categorical columns."
         )
 
         fill_value = None
