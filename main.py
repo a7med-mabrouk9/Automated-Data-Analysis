@@ -70,7 +70,6 @@ if uploaded_file is None:
 
 try:
 
-    # Load a new uploaded dataset
     if (
         "uploaded_name" not in st.session_state
         or st.session_state.uploaded_name != uploaded_file.name
@@ -82,7 +81,6 @@ try:
         st.session_state.df = uploaded_df.copy()
         st.session_state.uploaded_name = uploaded_file.name
 
-    # Initialize session state if needed
     if "original_df" not in st.session_state:
         st.session_state.original_df = load_data(uploaded_file).copy()
 
@@ -255,8 +253,16 @@ try:
 
                 col1, col2, col3 = st.columns(3)
 
-                col1.metric("Rows Before", len(old_df))
-                col2.metric("Rows After", len(result))
+                # Always show original dataset row count
+                col1.metric(
+                    "Rows Before",
+                    len(st.session_state.original_df)
+                )
+
+                col2.metric(
+                    "Rows After",
+                    len(result)
+                )
 
                 col3.metric(
                     "Missing Values After",
@@ -356,7 +362,6 @@ try:
 
         st.subheader("4. Detect and Remove Outliers")
 
-        # Exclude IDs and binary columns such as Country_...
         numeric_columns = [
             col
             for col in current.select_dtypes(include="number").columns
