@@ -1,834 +1,705 @@
-import streamlit as st
 import pandas as pd
-
-from data_upload import load_data, get_dataset_info
+import streamlit as st
 
 from data_cleaning import (
-    handle_missing_values,
-    remove_duplicates,
+    _is_true_numeric,
     convert_data_types,
     detect_outliers_iqr,
-    remove_outliers_iqr
+    handle_missing_values,
+    remove_duplicates,
+    remove_outliers_iqr,
 )
-
-from preprocessing import (
-    label_encode,
-    one_hot_encode,
-    standard_scale,
-    minmax_scale
-)
-
+from data_upload import get_dataset_info, load_data
 from eda import (
+    analyze_relationship,
+    correlation_matrix,
     descriptive_statistics,
-    numerical_statistics,
     frequency_distribution,
     group_by_analysis,
-    correlation_matrix,
-    analyze_relationship
+    numerical_statistics,
 )
-
-from visualization import (
-    create_histogram,
-    create_bar_chart,
-    create_pie_chart,
-    create_box_plot,
-    create_scatter_plot,
-    create_line_chart,
-    create_correlation_heatmap
-)
-
 from export import export_csv, export_excel, export_report
-
-
-# =========================
-# PAGE CONFIGURATION
-# =========================
-
-st.set_page_config(
-    page_title="Automated Data Analysis",
-    page_icon="📊",
-    layout="wide"
+from preprocessing import (
+    label_encode,
+    minmax_scale,
+    one_hot_encode,
+    standard_scale,
+)
+from visualization import (
+    create_bar_chart,
+    create_box_plot,
+    create_correlation_heatmap,
+    create_histogram,
+    create_line_chart,
+    create_pie_chart,
+    create_scatter_plot,
 )
 
-st.title("📊 Automated Data Analysis & Visualization Platform")
-st.write("Upload, clean, analyze and visualize your dataset.")
+
+MAX_HISTORY = 10
 
 
-# =========================
-# DATA UPLOAD
-# =========================
-
-uploaded_file = st.sidebar.file_uploader(
-    "Upload CSV or Excel",
-    type=["csv", "xlsx", "xls"]
-)
-
-if uploaded_file is None:
-    st.info("Please upload a dataset to get started.")
-    st.stop()
+def _get_file_key(uploaded_file):
+    file_id = getattr(uploaded_file, "file_id", None)
+    if file_id is not None:
+        return file_id
+    return (uploaded_file.name, uploaded_file.size)
 
 
-try:
+def _init_or_reload_data(uploaded_file):
+    file_key = _get_file_key(uploaded_file)
 
-    if (
-        "uploaded_name" not in st.session_state
-        or st.session_state.uploaded_name != uploaded_file.name
-    ):
-
+    if st.session_state.get("uploaded_key") != file_key:
         uploaded_df = load_data(uploaded_file)
-
         st.session_state.original_df = uploaded_df.copy()
         st.session_state.df = uploaded_df.copy()
-        st.session_state.uploaded_name = uploaded_file.name
+        st.session_state.uploaded_key = file_key
+        st.session_state.history = []
+        st.session_state.encoders = {}
+        st.session_state.scalers = {}
+        st.session_state.flash = None
 
-    if "original_df" not in st.session_state:
-        st.session_state.original_df = load_data(uploaded_file).copy()
+    st.session_state.setdefault("history", [])
+    st.session_state.setdefault("encoders", {})
+    st.session_state.setdefault("scalers", {})
+    st.session_state.setdefault("flash", None)
 
-    if "df" not in st.session_state:
+
+def _commit_df(new_df, message, level="success", warning=None):
+    history = st.session_state.setdefault("history", [])
+    history.append(st.session_state.df.copy())
+    if len(history) > MAX_HISTORY:
+        del history[0]
+    st.session_state.df = new_df
+    st.session_state.flash = (level, message, warning)
+    st.rerun()
+
+
+def _show_flash():
+    flash = st.session_state.pop("flash", None)
+    if not flash:
+        return
+    level, message, warning = flash
+    if level == "success":
+        st.success(message)
+    elif level == "info":
+        st.info(message)
+    elif level == "error":
+        st.error(message)
+    if warning:
+        st.warning(warning)
+
+
+def _arrow_safe(df):
+    """Avoid Arrow serialization errors on mixed-type summary tables."""
+    if df.empty:
+        return df
+    return df.fillna("").astype(str)
+
+
+def _get_true_numeric_columns(df):
+    return [col for col in df.columns if _is_true_numeric(df[col])]
+
+
+def _get_categorical_columns(df):
+    return df.select_dtypes(
+        include=["object", "string", "category", "bool"]
+    ).columns.tolist()
+
+
+@st.cache_data(show_spinner=False)
+def _cached_csv(df):
+    return export_csv(df)
+
+
+@st.cache_data(show_spinner=False)
+def _cached_excel(df):
+    return export_excel(df)
+
+
+@st.cache_data(show_spinner=False)
+def _cached_report(df):
+    return export_report(df)
+
+
+def render_sidebar_controls():
+    st.sidebar.divider()
+    history_len = len(st.session_state.get("history", []))
+
+    if st.sidebar.button("Undo Last Change", disabled=history_len == 0):
+        st.session_state.df = st.session_state.history.pop()
+        st.session_state.flash = ("info", "Reverted the last change.", None)
+        st.rerun()
+
+    if st.sidebar.button("Reset to Original Dataset"):
         st.session_state.df = st.session_state.original_df.copy()
+        st.session_state.history = []
+        st.session_state.encoders = {}
+        st.session_state.scalers = {}
+        st.session_state.flash = ("info", "Dataset reset to original upload.", None)
+        st.rerun()
 
-    menu = st.sidebar.radio(
-        "Navigation",
-        [
-            "Dashboard",
-            "Data Explorer",
-            "Data Cleaning",
-            "EDA",
-            "Visualization",
-            "Data Preprocessing",
-            "Export & Download"
-        ]
+
+def render_dashboard(df):
+    st.header("Dashboard")
+
+    info = get_dataset_info(df)
+
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Rows", len(df))
+    col2.metric("Columns", len(df.columns))
+    col3.metric("Missing Values", int(df.isnull().sum().sum()))
+    col4.metric("Duplicate Rows", int(df.duplicated().sum()))
+
+    st.subheader("Dataset Preview")
+    st.dataframe(df.head(), use_container_width=True)
+
+    st.subheader("Column Information")
+    st.write("Data Types:", info["data_types"])
+    st.write("Numerical Columns:", info["numerical_columns"])
+    st.write("Categorical Columns:", info["categorical_columns"])
+    st.write("Datetime Columns:", info["datetime_columns"])
+
+    st.subheader("Changes vs. Original Upload")
+    original = st.session_state.original_df
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Original Rows", len(original))
+    col2.metric("Current Rows", len(df), delta=len(df) - len(original))
+    col3.metric("Original Columns", len(original.columns))
+    col4.metric(
+        "Current Columns",
+        len(df.columns),
+        delta=len(df.columns) - len(original.columns),
     )
 
-    df = st.session_state.df.copy()
+
+def render_data_explorer(df):
+    st.header("Data Explorer")
+
+    if df.empty:
+        st.info("The dataset has no rows to display.")
+        return
+
+    st.subheader("First Rows")
+    st.dataframe(df.head(), use_container_width=True)
+
+    st.subheader("Last Rows")
+    st.dataframe(df.tail(), use_container_width=True)
+
+    st.subheader("Dataset Information")
+    st.write("Shape:", df.shape)
+    st.write("Columns:", df.columns.tolist())
+    st.write("Data Types:")
+    st.dataframe(
+        df.dtypes.astype(str).rename("dtype").to_frame(),
+        use_container_width=True,
+    )
+
+    st.subheader("Descriptive Statistics")
+    st.dataframe(_arrow_safe(descriptive_statistics(df)), use_container_width=True)
 
 
-    # =========================
-    # DASHBOARD
-    # =========================
+def render_data_cleaning(df):
+    st.header("Data Cleaning")
 
-    if menu == "Dashboard":
+    original = st.session_state.original_df
 
-        st.header("Dashboard")
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Original Rows", len(original))
+    col2.metric("Current Rows", len(df))
+    col3.metric("Missing Values", int(df.isnull().sum().sum()))
+    col4.metric("Duplicate Rows", int(df.duplicated().sum()))
 
-        info = get_dataset_info(df)
+    st.divider()
 
-        col1, col2, col3, col4 = st.columns(4)
+    # 1. HANDLE MISSING VALUES
+    st.subheader("1. Handle Missing Values")
 
-        col1.metric("Rows", len(df))
-        col2.metric("Columns", len(df.columns))
+    cols_with_missing = [col for col in df.columns if df[col].isnull().any()]
+    columns = st.multiselect(
+        "Select columns",
+        df.columns.tolist(),
+        default=cols_with_missing,
+        key="missing_columns",
+    )
 
-        col3.metric(
-            "Missing Values",
-            int(df.isnull().sum().sum())
-        )
+    strategy = st.selectbox(
+        "Missing Values Strategy",
+        ["mean", "median", "mode", "constant", "drop"],
+        index=2,
+    )
 
-        col4.metric(
-            "Duplicate Rows",
-            int(df.duplicated().sum())
-        )
+    st.caption(
+        "Use mean/median for numeric columns, mode for categorical/boolean columns, "
+        "constant for a fixed value, or drop to remove rows with missing values."
+    )
 
-        st.subheader("Dataset Preview")
-        st.dataframe(df.head(), use_container_width=True)
+    fill_value = None
+    if strategy == "constant":
+        fill_value = st.text_input("Replacement value")
 
-        st.subheader("Column Information")
-
-        st.write("Data Types:", info["data_types"])
-        st.write("Numerical Columns:", info["numerical_columns"])
-        st.write("Categorical Columns:", info["categorical_columns"])
-
-        st.subheader("Cleaning Comparison")
-
-        original = st.session_state.original_df
-
-        col1, col2, col3 = st.columns(3)
-
-        col1.metric("Original Rows", len(original))
-        col2.metric("Current Rows", len(df))
-
-        col3.metric(
-            "Rows Removed",
-            max(0, len(original) - len(df))
-        )
-
-
-    # =========================
-    # DATA EXPLORER
-    # =========================
-
-    elif menu == "Data Explorer":
-
-        st.header("Data Explorer")
-
-        st.subheader("First Rows")
-        st.dataframe(df.head(), use_container_width=True)
-
-        st.subheader("Last Rows")
-        st.dataframe(df.tail(), use_container_width=True)
-
-        st.subheader("Dataset Information")
-
-        st.write("Shape:", df.shape)
-        st.write("Columns:", df.columns.tolist())
-        st.write("Data Types:")
-        st.write(df.dtypes.astype(str))
-
-        st.subheader("Descriptive Statistics")
-        st.dataframe(descriptive_statistics(df))
-
-
-    # =========================
-    # DATA CLEANING
-    # =========================
-
-    elif menu == "Data Cleaning":
-
-        st.header("Data Cleaning")
-
-        original = st.session_state.original_df
-        current = st.session_state.df.copy()
-
-        st.subheader("Dataset Before and After Cleaning")
-
-        col1, col2, col3, col4 = st.columns(4)
-
-        col1.metric("Original Rows", len(original))
-        col2.metric("Current Rows", len(current))
-
-        col3.metric(
-            "Missing Values",
-            int(current.isnull().sum().sum())
-        )
-
-        col4.metric(
-            "Duplicate Rows",
-            int(current.duplicated().sum())
-        )
-
-        st.divider()
-
-        # 1. HANDLE MISSING VALUES
-
-        st.subheader("1. Handle Missing Values")
-
-        columns = st.multiselect(
-            "Select columns",
-            current.columns.tolist(),
-            default=current.columns.tolist(),
-            key="missing_columns"
-        )
-
-        strategy = st.selectbox(
-            "Missing Values Strategy",
-            ["mean", "median", "mode", "constant"],
-            index=2
-        )
-
-        st.caption(
-            "Missing values are filled without deleting rows. "
-            "Use mean/median for numerical columns and mode for categorical columns."
-        )
-
-        fill_value = None
-
-        if strategy == "constant":
-            fill_value = st.text_input("Replacement value")
-
-        if st.button("Apply Missing Values Cleaning"):
-
+    if st.button("Apply Missing Values Cleaning"):
+        if not columns:
+            st.warning("Please select at least one column.")
+        else:
             try:
+                old_na = int(df.isnull().sum().sum())
+                old_rows = len(df)
+                non_numeric_selected = [
+                    col for col in columns
+                    if not _is_true_numeric(df[col]) and df[col].isnull().any()
+                ]
 
-                old_df = st.session_state.df.copy()
+                result = handle_missing_values(df, strategy, columns, fill_value)
+                new_na = int(result.isnull().sum().sum())
+                new_rows = len(result)
 
-                result = handle_missing_values(
-                    old_df,
-                    strategy,
-                    columns,
-                    fill_value
+                warning = None
+                if strategy in ("mean", "median") and non_numeric_selected:
+                    warning = (
+                        "Non-numeric columns were filled with mode instead of "
+                        f"{strategy}: {', '.join(non_numeric_selected)}"
+                    )
+
+                _commit_df(
+                    result,
+                    f"Missing values updated! Missing: {old_na} -> {new_na}, "
+                    f"Rows: {old_rows} -> {new_rows}.",
+                    warning=warning,
                 )
-
-                st.session_state.df = result
-
-                st.success("Missing values cleaning completed!")
-
-                col1, col2, col3 = st.columns(3)
-
-                # Always show original dataset row count
-                col1.metric(
-                    "Rows Before",
-                    len(st.session_state.original_df)
-                )
-
-                col2.metric(
-                    "Rows After",
-                    len(result)
-                )
-
-                col3.metric(
-                    "Missing Values After",
-                    int(result.isnull().sum().sum())
-                )
-
-                st.subheader("Cleaned Dataset")
-                st.dataframe(result, use_container_width=True)
-
-            except Exception as e:
+            except ValueError as e:
                 st.error(str(e))
 
-        st.divider()
+    st.divider()
 
-        # 2. REMOVE DUPLICATES
+    # 2. REMOVE DUPLICATES
+    st.subheader("2. Remove Duplicates")
+    dup_count = int(df.duplicated().sum())
+    st.write("Duplicate rows found:", dup_count)
 
-        st.subheader("2. Remove Duplicates")
+    if st.button("Remove Duplicate Rows", disabled=dup_count == 0):
+        result = remove_duplicates(df)
+        removed = len(df) - len(result)
+        _commit_df(result, f"Removed {removed} duplicate row(s).")
 
-        st.write(
-            "Duplicate rows found:",
-            int(current.duplicated().sum())
-        )
+    st.divider()
 
-        if st.button("Remove Duplicate Rows"):
+    # 3. CONVERT DATA TYPES
+    st.subheader("3. Convert Data Types")
 
-            old_df = st.session_state.df.copy()
-
-            result = remove_duplicates(old_df)
-
-            st.session_state.df = result
-
-            st.success("Duplicate removal completed!")
-
-            col1, col2, col3 = st.columns(3)
-
-            col1.metric("Rows Before", len(old_df))
-            col2.metric("Rows After", len(result))
-
-            col3.metric(
-                "Rows Removed",
-                len(old_df) - len(result)
-            )
-
-            st.dataframe(result, use_container_width=True)
-
-        st.divider()
-
-        # 3. CONVERT DATA TYPES
-
-        st.subheader("3. Convert Data Types")
-
-        column = st.selectbox(
-            "Select column",
-            current.columns.tolist()
-        )
-
+    if not df.columns.tolist():
+        st.info("No columns available.")
+    else:
+        column = st.selectbox("Select column", df.columns.tolist())
         data_type = st.selectbox(
             "New data type",
-            ["numeric", "string", "datetime", "category"]
+            ["numeric", "string", "datetime", "category"],
         )
 
         if st.button("Convert Data Type"):
-
             try:
+                before_dtype = str(df[column].dtype)
+                before_na = int(df[column].isna().sum())
 
-                old_df = st.session_state.df.copy()
+                result = convert_data_types(df, {column: data_type})
 
-                result = convert_data_types(
-                    old_df,
-                    {column: data_type}
+                after_dtype = str(result[column].dtype)
+                after_na = int(result[column].isna().sum())
+                newly_missing = max(0, after_na - before_na)
+
+                warning = None
+                if newly_missing > 0:
+                    warning = (
+                        f"{newly_missing} value(s) in '{column}' could not be parsed "
+                        f"as {data_type} and were converted to missing (NaN/NaT)."
+                    )
+
+                _commit_df(
+                    result,
+                    f"Converted '{column}' from {before_dtype} to {after_dtype}.",
+                    warning=warning,
                 )
-
-                st.session_state.df = result
-
-                st.success("Data type conversion completed!")
-
-                col1, col2 = st.columns(2)
-
-                col1.metric(
-                    "Before",
-                    str(old_df[column].dtype)
-                )
-
-                col2.metric(
-                    "After",
-                    str(result[column].dtype)
-                )
-
-                st.dataframe(result, use_container_width=True)
-
-            except Exception as e:
+            except ValueError as e:
                 st.error(str(e))
 
-        st.divider()
+    st.divider()
 
-        # 4. DETECT AND REMOVE OUTLIERS
+    # 4. DETECT AND REMOVE OUTLIERS
+    st.subheader("4. Detect and Remove Outliers (IQR)")
 
-        st.subheader("4. Detect and Remove Outliers")
+    numeric_columns = _get_true_numeric_columns(df)
 
-        numeric_columns = [
-            col
-            for col in current.select_dtypes(include="number").columns
-            if current[col].nunique(dropna=True) > 10
-            and col.lower() not in ["id", "responseid"]
-        ]
-
-        if numeric_columns:
-
-            selected = st.multiselect(
-                "Select numerical columns",
-                numeric_columns,
-                default=[],
-                key="outlier_columns"
-            )
-
-            st.caption(
-                "Choose only meaningful numerical columns. "
-                "Country indicator columns and ID columns are excluded."
-            )
-
-            if st.button("Detect Outliers"):
-
-                if not selected:
-                    st.warning("Please select at least one column.")
-
-                else:
-
-                    result = detect_outliers_iqr(
-                        st.session_state.df,
-                        selected
-                    )
-
-                    for col, indexes in result.items():
-
-                        st.write(
-                            f"{col}: {len(indexes)} outliers detected"
-                        )
-
-            if st.button("Remove Outliers"):
-
-                if not selected:
-                    st.warning("Please select at least one column.")
-
-                else:
-
-                    old_df = st.session_state.df.copy()
-
-                    result = remove_outliers_iqr(
-                        old_df,
-                        selected
-                    )
-
-                    st.session_state.df = result
-
-                    st.success("Outliers removed successfully!")
-
-                    col1, col2, col3 = st.columns(3)
-
-                    col1.metric("Rows Before", len(old_df))
-                    col2.metric("Rows After", len(result))
-
-                    col3.metric(
-                        "Rows Removed",
-                        len(old_df) - len(result)
-                    )
-
-                    st.dataframe(result, use_container_width=True)
-
-        else:
-
-            st.info("No suitable numerical columns available.")
-
-        st.divider()
-
-        # FINAL CLEANING SUMMARY
-
-        st.subheader("Final Cleaning Summary")
-
-        cleaned = st.session_state.df
-
-        col1, col2, col3, col4 = st.columns(4)
-
-        col1.metric("Original Rows", len(original))
-        col2.metric("Current Rows", len(cleaned))
-
-        col3.metric(
-            "Missing Values",
-            int(cleaned.isnull().sum().sum())
-        )
-
-        col4.metric(
-            "Duplicate Rows",
-            int(cleaned.duplicated().sum())
-        )
-
-        st.subheader("Cleaned Dataset")
-
-        st.dataframe(
-            cleaned,
-            use_container_width=True
-        )
-
-        if st.button("Reset Dataset"):
-
-            st.session_state.df = st.session_state.original_df.copy()
-
-            st.success("Dataset reset successfully!")
-
-            st.rerun()
-
-
-    # =========================
-    # EDA
-    # =========================
-
-    elif menu == "EDA":
-
-        st.header("Exploratory Data Analysis")
-
-        st.subheader("Descriptive Statistics")
-        st.dataframe(descriptive_statistics(df))
-
-        st.subheader("Numerical Statistics")
-        st.dataframe(numerical_statistics(df))
-
-        st.divider()
-
-        st.subheader("Frequency Distribution")
-
-        column = st.selectbox("Choose column", df.columns)
-
-        st.dataframe(
-            frequency_distribution(df, column)
-        )
-
-        st.divider()
-
-        st.subheader("Group By Analysis")
-
-        group_column = st.selectbox(
-            "Group column",
-            df.columns,
-            key="group_column"
-        )
-
-        target_column = st.selectbox(
-            "Target column",
-            df.columns,
-            key="target_column"
-        )
-
-        operation = st.selectbox(
-            "Aggregation",
-            ["mean", "sum", "count", "min", "max", "median"]
-        )
-
-        if st.button("Run Group By"):
-
-            try:
-
-                result = group_by_analysis(
-                    df,
-                    group_column,
-                    target_column,
-                    operation
-                )
-
-                st.dataframe(result)
-
-            except Exception as e:
-                st.error(str(e))
-
-        st.divider()
-
-        st.subheader("Correlation Matrix")
-        st.dataframe(correlation_matrix(df))
-
-        st.subheader("Analyze Relationship")
-
-        col1 = st.selectbox(
-            "First column",
-            df.columns,
-            key="rel1"
-        )
-
-        col2 = st.selectbox(
-            "Second column",
-            df.columns,
-            key="rel2"
-        )
-
-        if st.button("Analyze Relationship"):
-
-            try:
-
-                st.dataframe(
-                    analyze_relationship(df, col1, col2)
-                )
-
-            except Exception as e:
-                st.error(str(e))
-
-
-    # =========================
-    # VISUALIZATION
-    # =========================
-
-    elif menu == "Visualization":
-
-        st.header("Data Visualization")
-
-        chart = st.selectbox(
-            "Choose chart",
-            [
-                "Histogram",
-                "Bar Chart",
-                "Pie Chart",
-                "Box Plot",
-                "Scatter Plot",
-                "Line Chart",
-                "Correlation Heatmap"
-            ]
-        )
-
-        numeric_columns = df.select_dtypes(
-            include="number"
-        ).columns.tolist()
-
-        if chart == "Histogram":
-
-            if numeric_columns:
-
-                column = st.selectbox(
-                    "Column",
-                    numeric_columns
-                )
-
-                if st.button("Create Chart"):
-
-                    st.plotly_chart(
-                        create_histogram(df, column),
-                        use_container_width=True
-                    )
-
-            else:
-                st.warning("No numerical columns available.")
-
-        elif chart in ["Bar Chart", "Pie Chart"]:
-
-            column = st.selectbox("Column", df.columns)
-
-            if st.button("Create Chart"):
-
-                if chart == "Bar Chart":
-                    fig = create_bar_chart(df, column)
-                else:
-                    fig = create_pie_chart(df, column)
-
-                st.plotly_chart(
-                    fig,
-                    use_container_width=True
-                )
-
-        elif chart == "Box Plot":
-
-            if numeric_columns:
-
-                column = st.selectbox(
-                    "Column",
-                    numeric_columns
-                )
-
-                if st.button("Create Chart"):
-
-                    st.plotly_chart(
-                        create_box_plot(df, column),
-                        use_container_width=True
-                    )
-
-            else:
-                st.warning("No numerical columns available.")
-
-        elif chart in ["Scatter Plot", "Line Chart"]:
-
-            if len(numeric_columns) >= 2:
-
-                x = st.selectbox("X Axis", numeric_columns)
-
-                y = st.selectbox(
-                    "Y Axis",
-                    numeric_columns,
-                    index=1
-                )
-
-                if st.button("Create Chart"):
-
-                    if chart == "Scatter Plot":
-
-                        fig = create_scatter_plot(df, x, y)
-
-                    else:
-
-                        fig = create_line_chart(df, x, y)
-
-                    st.plotly_chart(
-                        fig,
-                        use_container_width=True
-                    )
-
-            else:
-                st.warning(
-                    "At least two numerical columns are required."
-                )
-
-        elif chart == "Correlation Heatmap":
-
-            if st.button("Create Chart"):
-
-                try:
-
-                    st.plotly_chart(
-                        create_correlation_heatmap(df),
-                        use_container_width=True
-                    )
-
-                except Exception as e:
-                    st.error(str(e))
-
-
-    # =========================
-    # DATA PREPROCESSING
-    # =========================
-
-    elif menu == "Data Preprocessing":
-
-        st.header("Data Preprocessing")
-
-        categorical_columns = df.select_dtypes(
-            exclude="number"
-        ).columns.tolist()
-
-        numeric_columns = df.select_dtypes(
-            include="number"
-        ).columns.tolist()
-
-        st.subheader("Label Encoding")
-
-        columns = st.multiselect(
-            "Select categorical columns",
-            categorical_columns,
-            key="label_columns"
-        )
-
-        if st.button("Apply Label Encoding"):
-
-            try:
-
-                result, _ = label_encode(df, columns)
-
-                st.session_state.df = result
-
-                st.success("Label Encoding completed!")
-
-                st.dataframe(result)
-
-            except Exception as e:
-                st.error(str(e))
-
-        st.divider()
-
-        st.subheader("One Hot Encoding")
-
-        columns = st.multiselect(
-            "Select columns",
-            categorical_columns,
-            key="onehot_columns"
-        )
-
-        if st.button("Apply One Hot Encoding"):
-
-            try:
-
-                result = one_hot_encode(df, columns)
-
-                st.session_state.df = result
-
-                st.success("One Hot Encoding completed!")
-
-                st.dataframe(result)
-
-            except Exception as e:
-                st.error(str(e))
-
-        st.divider()
-
-        st.subheader("Feature Scaling")
-
-        columns = st.multiselect(
+    if numeric_columns:
+        selected = st.multiselect(
             "Select numerical columns",
             numeric_columns,
-            key="scaling_columns"
+            default=[],
+            key="outlier_columns",
+        )
+        st.caption(
+            "Select meaningful numerical columns only (avoid ID or binary indicator columns)."
         )
 
-        method = st.selectbox(
-            "Scaling Method",
-            ["StandardScaler", "MinMaxScaler"]
+        col1, col2 = st.columns(2)
+        if col1.button("Detect Outliers"):
+            if not selected:
+                st.warning("Please select at least one column.")
+            else:
+                result = detect_outliers_iqr(df, selected)
+                all_indices = set()
+                for col, indexes in result.items():
+                    all_indices.update(indexes)
+                    st.write(f"- **{col}**: {len(indexes)} outlier(s) detected")
+                st.info(f"Total unique rows flagged: {len(all_indices)}")
+
+        if col2.button("Remove Outliers"):
+            if not selected:
+                st.warning("Please select at least one column.")
+            else:
+                result = remove_outliers_iqr(df, selected)
+                removed = len(df) - len(result)
+                _commit_df(result, f"Removed {removed} outlier row(s).")
+    else:
+        st.info("No numerical columns available.")
+
+    st.divider()
+
+    st.subheader("Current Dataset Preview")
+    st.dataframe(df.head(50), use_container_width=True)
+
+
+def render_eda(df):
+    st.header("Exploratory Data Analysis")
+
+    if df.empty:
+        st.info("The dataset has no rows to analyze.")
+        return
+
+    st.subheader("Descriptive Statistics")
+    st.dataframe(_arrow_safe(descriptive_statistics(df)), use_container_width=True)
+
+    st.subheader("Numerical Statistics")
+    num_stats = numerical_statistics(df)
+    if num_stats.empty:
+        st.info("No numerical columns available.")
+    else:
+        st.dataframe(num_stats, use_container_width=True)
+
+    st.divider()
+
+    st.subheader("Frequency Distribution")
+    column = st.selectbox("Choose column", df.columns)
+    st.dataframe(frequency_distribution(df, column), use_container_width=True)
+
+    st.divider()
+
+    st.subheader("Group By Analysis")
+    group_column = st.selectbox("Group column", df.columns, key="group_column")
+    operation = st.selectbox(
+        "Aggregation",
+        ["mean", "sum", "count", "min", "max", "median"],
+    )
+
+    if operation in ("mean", "sum", "median"):
+        target_options = _get_true_numeric_columns(df)
+    else:
+        target_options = df.columns.tolist()
+
+    if not target_options:
+        st.info(f"No numerical target columns available for '{operation}'.")
+    else:
+        target_column = st.selectbox(
+            "Target column",
+            target_options,
+            key="target_column",
         )
-
-        if st.button("Apply Scaling"):
-
+        if st.button("Run Group By"):
             try:
+                result = group_by_analysis(df, group_column, target_column, operation)
+                st.dataframe(result, use_container_width=True)
+            except ValueError as e:
+                st.error(str(e))
 
-                if method == "StandardScaler":
+    st.divider()
 
-                    result, _ = standard_scale(df, columns)
+    st.subheader("Correlation Matrix")
+    corr = correlation_matrix(df)
+    if corr.empty:
+        st.info("No numerical columns available.")
+    else:
+        st.dataframe(corr, use_container_width=True)
 
-                else:
+    st.subheader("Analyze Relationship")
+    col1 = st.selectbox("First column", df.columns, key="rel1")
+    col2 = st.selectbox("Second column", df.columns, key="rel2")
 
-                    result, _ = minmax_scale(df, columns)
+    if st.button("Analyze Relationship"):
+        try:
+            st.dataframe(analyze_relationship(df, col1, col2), use_container_width=True)
+        except ValueError as e:
+            st.error(str(e))
 
-                st.session_state.df = result
 
-                st.success("Scaling completed!")
+def render_visualization(df):
+    st.header("Data Visualization")
 
-                st.dataframe(result)
+    if df.empty:
+        st.info("The dataset has no rows to visualize.")
+        return
 
-            except Exception as e:
+    chart = st.selectbox(
+        "Choose chart",
+        [
+            "Histogram",
+            "Bar Chart",
+            "Pie Chart",
+            "Box Plot",
+            "Scatter Plot",
+            "Line Chart",
+            "Correlation Heatmap",
+        ],
+    )
+
+    numeric_columns = _get_true_numeric_columns(df)
+
+    if chart == "Histogram":
+        if numeric_columns:
+            column = st.selectbox("Column", numeric_columns)
+            if st.button("Create Chart"):
+                st.plotly_chart(create_histogram(df, column), use_container_width=True)
+        else:
+            st.warning("No numerical columns available.")
+
+    elif chart in ("Bar Chart", "Pie Chart"):
+        column = st.selectbox("Column", df.columns)
+        default_top = 20 if chart == "Bar Chart" else 15
+        top_n = st.slider("Max categories shown", min_value=5, max_value=50, value=default_top)
+        include_missing = st.checkbox("Include missing values", value=False)
+
+        if st.button("Create Chart"):
+            if chart == "Bar Chart":
+                fig = create_bar_chart(
+                    df,
+                    column,
+                    top_n=top_n,
+                    include_missing=include_missing,
+                )
+            else:
+                fig = create_pie_chart(
+                    df,
+                    column,
+                    top_n=top_n,
+                    include_missing=include_missing,
+                )
+            st.plotly_chart(fig, use_container_width=True)
+
+    elif chart == "Box Plot":
+        if numeric_columns:
+            column = st.selectbox("Column", numeric_columns)
+            if st.button("Create Chart"):
+                st.plotly_chart(create_box_plot(df, column), use_container_width=True)
+        else:
+            st.warning("No numerical columns available.")
+
+    elif chart == "Scatter Plot":
+        if len(numeric_columns) >= 2:
+            x = st.selectbox("X Axis", numeric_columns)
+            y = st.selectbox("Y Axis", numeric_columns, index=1)
+            if st.button("Create Chart"):
+                st.plotly_chart(create_scatter_plot(df, x, y), use_container_width=True)
+        else:
+            st.warning("At least two numerical columns are required.")
+
+    elif chart == "Line Chart":
+        if numeric_columns:
+            x = st.selectbox("X Axis (sorted)", df.columns.tolist())
+            y = st.selectbox("Y Axis", numeric_columns)
+            if st.button("Create Chart"):
+                st.plotly_chart(create_line_chart(df, x, y), use_container_width=True)
+        else:
+            st.warning("At least one numerical column is required for the Y axis.")
+
+    elif chart == "Correlation Heatmap":
+        if st.button("Create Chart"):
+            try:
+                st.plotly_chart(create_correlation_heatmap(df), use_container_width=True)
+            except ValueError as e:
                 st.error(str(e))
 
 
-    # =========================
-    # EXPORT & DOWNLOAD
-    # =========================
+def render_preprocessing(df):
+    st.header("Data Preprocessing")
 
-    elif menu == "Export & Download":
+    categorical_columns = _get_categorical_columns(df)
+    numeric_columns = _get_true_numeric_columns(df)
 
-        st.header("Export & Download")
+    st.subheader("Label Encoding")
+    label_cols = st.multiselect(
+        "Select categorical columns",
+        categorical_columns,
+        key="label_columns",
+    )
+    if st.button("Apply Label Encoding"):
+        if not label_cols:
+            st.warning("Please select at least one column.")
+        else:
+            try:
+                result, encoders = label_encode(df, label_cols)
+                st.session_state.encoders.update(encoders)
+                _commit_df(
+                    result,
+                    f"Label encoding applied to: {', '.join(label_cols)}.",
+                )
+            except ValueError as e:
+                st.error(str(e))
 
-        st.subheader("Download Dataset")
+    st.divider()
 
-        st.download_button(
-            "Download CSV",
-            data=export_csv(df),
-            file_name="cleaned_data.csv",
-            mime="text/csv"
-        )
+    st.subheader("One Hot Encoding")
+    onehot_cols = st.multiselect(
+        "Select columns",
+        categorical_columns,
+        key="onehot_columns",
+    )
+    dummy_na = st.checkbox("Add indicator column for missing values", value=False)
+    if st.button("Apply One Hot Encoding"):
+        if not onehot_cols:
+            st.warning("Please select at least one column.")
+        else:
+            try:
+                result = one_hot_encode(df, onehot_cols, dummy_na=dummy_na)
+                added = len(result.columns) - len(df.columns)
+                _commit_df(
+                    result,
+                    f"One-hot encoding completed! Columns changed by {added:+d}.",
+                )
+            except ValueError as e:
+                st.error(str(e))
 
+    st.divider()
+
+    st.subheader("Feature Scaling")
+    scale_cols = st.multiselect(
+        "Select numerical columns",
+        numeric_columns,
+        key="scaling_columns",
+    )
+    method = st.selectbox("Scaling Method", ["StandardScaler", "MinMaxScaler"])
+    if st.button("Apply Scaling"):
+        if not scale_cols:
+            st.warning("Please select at least one column.")
+        else:
+            try:
+                if method == "StandardScaler":
+                    result, scaler = standard_scale(df, scale_cols)
+                else:
+                    result, scaler = minmax_scale(df, scale_cols)
+                st.session_state.scalers[method] = {
+                    "columns": scale_cols,
+                    "scaler": scaler,
+                }
+                _commit_df(
+                    result,
+                    f"{method} applied to: {', '.join(scale_cols)}.",
+                )
+            except ValueError as e:
+                st.error(str(e))
+
+    encoders = st.session_state.get("encoders", {})
+    scalers = st.session_state.get("scalers", {})
+    if encoders or scalers:
+        with st.expander("Saved Preprocessing Artifacts"):
+            if encoders:
+                st.write("Label-encoded columns:", list(encoders.keys()))
+            if scalers:
+                st.write(
+                    "Fitted scalers:",
+                    {k: v["columns"] for k, v in scalers.items()},
+                )
+
+    st.divider()
+    st.subheader("Current Dataset Preview")
+    st.dataframe(df.head(50), use_container_width=True)
+
+
+def render_export(df):
+    st.header("Export & Download")
+
+    st.subheader("Download Dataset")
+
+    csv_data = _cached_csv(df)
+    st.download_button(
+        "Download CSV",
+        data=csv_data,
+        file_name="cleaned_data.csv",
+        mime="text/csv",
+    )
+
+    try:
+        excel_data = _cached_excel(df)
         st.download_button(
             "Download Excel",
-            data=export_excel(df),
+            data=excel_data,
             file_name="cleaned_data.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
+    except ValueError as e:
+        st.warning(f"Excel export unavailable: {e}")
 
-        st.divider()
+    st.divider()
 
-        st.subheader("Download Analysis Report")
+    st.subheader("Download Analysis Report")
+    report_data = _cached_report(df)
+    st.download_button(
+        "Download Report",
+        data=report_data,
+        file_name="analysis_report.txt",
+        mime="text/plain",
+    )
 
-        st.download_button(
-            "Download Report",
-            data=export_report(df),
-            file_name="analysis_report.txt",
-            mime="text/plain"
-        )
+
+PAGES = {
+    "Dashboard": render_dashboard,
+    "Data Explorer": render_data_explorer,
+    "Data Cleaning": render_data_cleaning,
+    "EDA": render_eda,
+    "Visualization": render_visualization,
+    "Data Preprocessing": render_preprocessing,
+    "Export & Download": render_export,
+}
 
 
-except Exception as e:
+def main():
+    st.set_page_config(
+        page_title="Automated Data Analysis",
+        page_icon="📊",
+        layout="wide",
+    )
 
-    st.error(f"An error occurred: {e}")
+    st.title("📊 Automated Data Analysis & Visualization Platform")
+    st.write("Upload, clean, analyze and visualize your dataset.")
+
+    uploaded_file = st.sidebar.file_uploader(
+        "Upload CSV or Excel",
+        type=["csv", "xlsx", "xls"],
+    )
+
+    if uploaded_file is None:
+        st.info("Please upload a dataset to get started.")
+        return
+
+    try:
+        _init_or_reload_data(uploaded_file)
+    except ValueError as e:
+        st.error(str(e))
+        return
+
+    menu = st.sidebar.radio("Navigation", list(PAGES.keys()))
+    render_sidebar_controls()
+
+    _show_flash()
+    PAGES[menu](st.session_state.df)
+
+
+if __name__ == "__main__":
+    main()
